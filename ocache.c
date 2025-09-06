@@ -20,9 +20,60 @@
 #include <libraries/dos.h>
 #include <proto/dos.h>
 #include <proto/exec.h>
-#include "cache.h"
+#include <clib/alib_protos.h>
+#include <devices/trackdisk.h>
 
-int 							 devopen = NULL;	/* Flag: has the device been opened */
+#define DEV_BEGINIO (-30)
+#define DEV_ABORTIO (-36)
+#define DISK_IN		0
+#define DISK_OUT	1
+#define ITEM_SIZE 512
+
+extern BPTR _Backstdout;
+extern BOOL cli;
+extern ULONG reads, readhits, writes;
+extern ULONG sectorsize, linesize, sets, lines;
+extern char *device;
+extern int unit;
+void bprintf(char *format,...);
+void Cleanexit(char *errormsg);
+int DiskInDrive(void);
+int parse_args(int argc, char *argv[]);
+void InfoServer(struct MsgPort *infoport);
+void Cleanup(void);
+
+struct INFOMessage {
+	struct Message INFO_Msg;
+	int INFO_Command;
+	ULONG INFO_Reads;
+	ULONG INFO_Readhits;
+	ULONG INFO_Writes;
+	ULONG INFO_Sectorsize;
+	ULONG INFO_Linesize;
+	ULONG INFO_Sets;
+	ULONG INFO_Lines;
+};
+
+#define INFO_KILL 1
+#define INFO_STATS 2
+
+union sector {
+	ULONG sector;
+	struct {
+		unsigned offset : 9;
+		unsigned line : 5;
+		unsigned key : 18;
+	} s;
+};
+
+struct cache_line {
+   int  key;                     /* Item key 								*/
+   int  age;                     /* AGE for LRU alg 						*/
+   int  valid;							/* 1=buffer valid, 0=not				*/
+   char *buffer;                	/* [LINE_SIZE][ITEM_SIZE] of DATA 	*/
+};
+
+BOOL 							 devopen = FALSE;	/* Flag: has the device been opened */
 struct MsgPort  			*devport = NULL;	/* Device's message port				*/
 struct MsgPort 			*infoport= NULL;	/* The info server port					*/
 struct IOStdReq 			*IO		= NULL;	/* All IO goes through here now. 	*/
@@ -30,45 +81,30 @@ struct SignalSemaphore 	*ss		= NULL;	/* To force single threading	 		*/
 														/* through the code responsible	 	*/
 														/* for updating the cache	 			*/
 
-														/* Pointer to the old vector			*/  
-void (*__asm oldbeginio)(register __a1 struct IOStdReq *,
-								 register __a6 struct Device *dev);
+														/* Pointer to the old vector			*/
+void (*oldbeginio)(struct IOStdReq *req asm("a1"), struct Device *dev asm("a6"));
 
-
-void CopyMemQuick(char *, char *, long);
+struct cache_line *cache = NULL;
+char *globbuffer = NULL;
 
 ULONG counter;
 ULONG allocnum 	= 0;
 ULONG reads 		= 0;
 ULONG readhits 	= 0;
 ULONG writes 		= 0;
-ULONG sectorsize;
 
-IMPORT ULONG linesize;			/* from arg.c */
-IMPORT ULONG sets;
-IMPORT ULONG lines;
-IMPORT UBYTE *device;
-IMPORT int   unit;
-IMPORT BOOL  killcache;
-
-IMPORT ULONG sectormask;
-IMPORT ULONG linemask;
-
-IMPORT BOOL  cli;
-IMPORT ULONG _Backstdout;
-
-struct cache_line *cache = NULL;
+extern BOOL killcache, cacheinfo;
+extern ULONG sectormask, linemask;
 
 /*
  * A buffer for scsidisk.device to go through.
  */
-char __chip *globbuffer = NULL;
 
-/* 
+/*
  * This functions checks the cache. If the sector is there, it returns
  * the buffer, otherwise it returns NULL.
  */
-char *FindCache(union sector *s,int set) 
+char *FindCache(union sector *s,int set)
 {
    return & (cache[set * lines + s->s.line].buffer[s->s.offset * ITEM_SIZE ] ) ;
 }
@@ -76,11 +112,11 @@ char *FindCache(union sector *s,int set)
 /*
  * Scan for sector, and return the set it resides in.
  */
-int FindEntry(union sector *s) 
+int FindEntry(union sector *s)
 {
 int set;
 
-   for (set = 0; set < sets; set++) 
+   for (set = 0; set < sets; set++)
       if (cache[set * lines + s->s.line].valid) {
          if (cache[set * lines + s->s.line].key == s->s.key) {
             cache[set * lines + s->s.line].age = counter ++ ;
@@ -100,7 +136,7 @@ int set;
  * can't fill it, remember to clear it!
  */
 
-int AllocCache(union sector *s) 
+int AllocCache(union sector *s)
 {
 int set ;
 int oldest ;
@@ -112,21 +148,21 @@ int age ;
    oldest = 0 ;
    found  = 0 ;
 
-   for (set = 0; set < sets; set++) 
+   for (set = 0; set < sets; set++)
       if (cache[set * lines + s->s.line].valid) {
          if (cache[set * lines + s->s.line].key != s->s.key) {
             /*
-             * This 'age' calculation is complicated since normally, 
+             * This 'age' calculation is complicated since normally,
              * AGE = COUNTER - CACHE.AGE, however, if counter has
              * wrapped to zero, such evaluation evaluates ages of < 0 and
              * these entries will never be reselected for reuse.
              *
              * If counter wraps to zero, then CACHE.AGE is generally larger
-             * than COUNTER, so we evaluate age as the total of MAXINT-AGE 
+             * than COUNTER, so we evaluate age as the total of MAXINT-AGE
              * plus the current value of the counter. IE, how much it took to
              * wrap and reach the current position.
              *
-             * Hence, 
+             * Hence,
              * AGE = ~0 - CACHE.AGE + COUNTER
              */
             age = cache[set * lines + s->s.line].age ;
@@ -160,7 +196,7 @@ int age ;
     * If no buffer, allocate one.
     */
    if (! cache[set * lines + s->s.line].buffer )
-      if (cache[set * lines + s->s.line].buffer = AllocMem(linesize * ITEM_SIZE, MEMF_PUBLIC))
+      if ((cache[set * lines + s->s.line].buffer = AllocMem(linesize * ITEM_SIZE, MEMF_PUBLIC)))
 			allocnum++;
 
    /*
@@ -183,7 +219,7 @@ int age ;
  * Allocate a line of cache and read it from disk.
  */
 
-int ReadCache(union sector *s) 
+int ReadCache(union sector *s)
 {
 struct MsgPort *port;
 char *dest;
@@ -191,7 +227,7 @@ int  set;
 
    ObtainSemaphore(ss);
 
-   port = CreatePort(NULL, NULL) ;
+   port = CreatePort(NULL, (ULONG)NULL) ;
 
    if (!port) {
       ReleaseSemaphore(ss) ;
@@ -209,7 +245,7 @@ int  set;
    IO->io_Data = (APTR) globbuffer ;
 
    oldbeginio(IO,IO->io_Device) ;
-   WaitIO(IO) ;
+   WaitIO((struct IORequest *)IO) ;
 
    DeletePort(port) ;
 
@@ -233,7 +269,7 @@ int  set;
    return 0 ;
    }
 
-int ReadBufferToCache(int linestart,int unread,char *buffer) 
+int ReadBufferToCache(int linestart,int unread,char *buffer)
 {
 union sector s ;
 struct MsgPort *port ;
@@ -242,7 +278,7 @@ int set ;
    ObtainSemaphore(ss);
    s.sector = linestart ;
 
-   port = CreatePort(NULL, NULL) ;
+   port = CreatePort(NULL, (ULONG)NULL) ;
 
    if (!port) {
       ReleaseSemaphore(ss) ;
@@ -261,7 +297,7 @@ int set ;
    IO->io_Data = (APTR) buffer ;
 
    oldbeginio(IO,IO->io_Device) ;
-   WaitIO(IO) ;
+   WaitIO((struct IORequest *)IO) ;
 
    DeletePort(port) ;
 
@@ -294,7 +330,7 @@ int set ;
  * is in the cache.
  */
 
-int NextEntry(union sector *s, int set) 
+int NextEntry(union sector *s, int set)
 {
 int line ;
 
@@ -312,12 +348,12 @@ int line ;
  * Search for sector, and mark it invalid.
  */
 
-void ClearEntry(union sector *s,int set) 
+void ClearEntry(union sector *s,int set)
 {
    cache[set * lines + s->s.line].valid = 0 ;
 }
 
-int CacheUpdate(union sector *s, int seccount, char *buffer) 
+int CacheUpdate(union sector *s, int seccount, char *buffer)
 {
 int set ;
 
@@ -339,8 +375,8 @@ int set ;
    return 0 ;
 }
 
-void __saveds __asm mybeginio(register __a1 struct IOStdReq *req,
-                              register __a6 struct Device *dev) 
+void mybeginio(struct IOStdReq *req asm("a1"),
+                              struct Device *dev asm("a6"))
 {
 union sector s;
 int   set;
@@ -377,7 +413,7 @@ int   linestart;
 	            source = FindCache(&s,set) ;
 	            }
 
-				if (source) 
+				if (source)
 					readhits++;
 	
 	         /*
@@ -422,7 +458,7 @@ int   linestart;
 	             */
 	            unread = 0 ;
 	
-	            linestart = s.sector ; 
+	            linestart = s.sector ;
 	
 	            /*
 	             * Scan counting sectors that need reading.
@@ -488,7 +524,7 @@ int   linestart;
 ** unit it builds two message port names, one for the device control and
 ** one for the local info server.  If the user has specified the quit
 ** flag on the command line, a message with the INFO_KILL command is sent
-** to the info server and then the code is exited.  
+** to the info server and then the code is exited.
 **
 ** If this is not the kill request, but rather the actual invocation of the
 ** cache, the two ports are created.  If the device port already exists,
@@ -499,7 +535,7 @@ int   linestart;
 ** wait for commands, such as KILL or STATS, and services those requests.
 */
 
-int main(int argc, char *argv[]) 
+int main(int argc, char *argv[])
 {
 char portname[40];
 char infoportname[40];
@@ -507,7 +543,7 @@ char programname[40];
 
 	cli = (argc != 0);
 
-	if (cli) 
+	if (cli)
 		if (parse_args(argc, argv))
 			Cleanexit(NULL);
 
@@ -524,10 +560,10 @@ char programname[40];
 	
 	if (killcache)	{							/* Remove the cache and exit	*/
 		struct MsgPort *port_to_kill;	
-		if (port_to_kill = FindPort(infoportname)) {
+		if ((port_to_kill = FindPort((CONST_STRPTR)infoportname))) {
 			struct MsgPort *replyport;
 
-			if (!(replyport = CreatePort(NULL, NULL)))
+			if (!(replyport = CreatePort(NULL, (ULONG)NULL)))
 				Cleanexit("Error creating temporary port");
 			else {
 				struct INFOMessage msg;
@@ -541,7 +577,7 @@ char programname[40];
 				DeletePort(replyport);		/* Remove the reply port		*/
 				Cleanexit(NULL);				/* Exit this thread				*/
 			}
-		} else 
+		} else
 			Cleanexit("Problem: Can't find that cache's info port!");
 	}
 
@@ -551,19 +587,19 @@ char programname[40];
 	if (!(globbuffer = AllocMem(linesize * ITEM_SIZE, MEMF_PUBLIC | MEMF_CLEAR)))
 		Cleanexit("Error allocating memory for global buffer.");
 
-	if (FindPort(portname)) 
+	if (FindPort((CONST_STRPTR)portname))
 		Cleanexit("HyperCache is already active on this device.");
 
-	if (!(devport = CreatePort(portname, 0)))
+	if (!(devport = CreatePort((CONST_STRPTR)portname, 0)))
 		Cleanexit("An error occurred creating the message port");
 
-	if (!(infoport = CreatePort(infoportname, 0)))
+	if (!(infoport = CreatePort((CONST_STRPTR)infoportname, 0)))
 		Cleanexit("An error occurred creating the info port");
 
 	if (!(IO = CreateStdIO(devport)))
 		Cleanexit("An error occurred creating the IO request");
 
-	if (OpenDevice(device, unit, (struct IORequest *)IO, 0))
+	if (OpenDevice((CONST_STRPTR)device, unit, (struct IORequest *)IO, 0))
 		Cleanexit("An error occurred opening the device");
 	else
 		devopen = 1;
@@ -571,17 +607,17 @@ char programname[40];
 	if (!(ss = AllocMem(sizeof(struct SignalSemaphore), MEMF_PUBLIC | MEMF_CLEAR)))
 		Cleanexit("An error occurred allocating semaphore memory");
 
-   SumLibrary( (struct Library *) IO->io_Device) ; 
+   SumLibrary( (struct Library *) IO->io_Device) ;
 
    InitSemaphore(ss) ;
 
-   oldbeginio = SetFunction((struct Library *)IO->io_Device,DEV_BEGINIO,(__fptr)mybeginio) ;
+   oldbeginio = (void (*)(struct IOStdReq *, struct Device *))SetFunction((struct Library *)IO->io_Device,DEV_BEGINIO,(APTR)mybeginio) ;
 
 	bprintf("[Cache installed successfully]\n");
-	InfoServer(infoport); 
+	InfoServer(infoport);
 
    ObtainSemaphore(ss) ;
-   SetFunction((struct Library *)IO->io_Device,DEV_BEGINIO,(__fptr)oldbeginio) ;
+   SetFunction((struct Library *)IO->io_Device,DEV_BEGINIO,(APTR)oldbeginio) ;
    ReleaseSemaphore(ss) ;
 
 	Cleanup();
@@ -597,7 +633,7 @@ char programname[40];
 
 void Cleanexit(char *errormsg)
 {
-	if (errormsg) 
+	if (errormsg)
 		bprintf("HCACHE ERROR: %s\n", errormsg);
 
 	Cleanup();
@@ -609,7 +645,7 @@ void Cleanexit(char *errormsg)
 }
 
 /*
-	Clean up global allocations 
+	Clean up global allocations
 */
 
 void Cleanup(void)
@@ -644,6 +680,30 @@ int line, set;
 		FreeMem(globbuffer, linesize * ITEM_SIZE);
 	if (cache)
 		FreeMem(cache, sizeof(struct cache_line) * sets * lines);
-   if (_Backstdout) 
+   if (_Backstdout)
 		Close(_Backstdout);
+}
+
+int DiskInDrive(void)
+{
+struct MsgPort     *port;
+int status;
+
+	ObtainSemaphore(ss);
+
+	port = CreatePort(NULL, (ULONG)NULL) ;
+	if (!port) {
+		ReleaseSemaphore(ss) ;
+		return DISK_OUT ;				/* Can't check... assume still in */
+	}
+
+   IO->io_Message.mn_ReplyPort = port ;
+   IO->io_Command = TD_CHANGESTATE;
+   oldbeginio(IO,IO->io_Device) ;
+	WaitIO((struct IORequest *)IO) ;
+	status = IO->io_Actual;
+	DeletePort(port) ;
+	ReleaseSemaphore(ss);
+
+	return status;
 }
